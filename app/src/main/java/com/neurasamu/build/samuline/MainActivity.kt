@@ -1,6 +1,13 @@
 package com.neurasamu.build.samuline
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -84,6 +91,14 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun hasStoragePermission(context: android.content.Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Environment.isExternalStorageManager()
+    } else {
+        context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }
+}
+
 private sealed class HistorySheetState {
     object Closed : HistorySheetState()
     object List : HistorySheetState()
@@ -112,6 +127,7 @@ fun SaMulineApp() {
 
     var termuxInstalled by remember { mutableStateOf(TermuxAvailability.isTermuxInstalled(context)) }
     var permGranted by remember { mutableStateOf(TermuxAvailability.hasRunCommandPermission(context)) }
+    var storageGranted by remember { mutableStateOf(hasStoragePermission(context)) }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -119,9 +135,22 @@ fun SaMulineApp() {
         permGranted = granted
     }
 
+    val storageSettingsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        storageGranted = hasStoragePermission(context)
+    }
+
+    val storagePermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        storageGranted = granted
+    }
+
     LaunchedEffect(Unit) {
         termuxInstalled = TermuxAvailability.isTermuxInstalled(context)
         permGranted = TermuxAvailability.hasRunCommandPermission(context)
+        storageGranted = hasStoragePermission(context)
     }
 
     DisposableEffect(Unit) {
@@ -204,6 +233,38 @@ fun SaMulineApp() {
                 Spacer(Modifier.height(8.dp))
             }
 
+            if (!storageGranted) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("Storage access needed", style = MaterialTheme.typography.titleSmall)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "SaMuline needs shared storage access to exchange files with Termux.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                    try {
+                                        val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                            data = Uri.parse("package:" + context.packageName)
+                                        }
+                                        storageSettingsLauncher.launch(intent)
+                                    } catch (_: Exception) {}
+                                } else {
+                                    storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                }
+                            }) { Text("Grant") }
+                            TextButton(onClick = { storageGranted = hasStoragePermission(context) }) {
+                                Text("Refresh")
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("INPUT", style = MaterialTheme.typography.labelMedium)
                 Spacer(Modifier.weight(1f))
@@ -247,6 +308,10 @@ fun SaMulineApp() {
                     if (cmd.isBlank()) return@IconButton
                     if (!TermuxAvailability.isFullyAvailable(context)) {
                         statusText = "Termux not ready"
+                        return@IconButton
+                    }
+                    if (!storageGranted) {
+                        statusText = "Storage permission required"
                         return@IconButton
                     }
                     scope.launch {

@@ -119,6 +119,39 @@ class ExecutionManager(private val context: Context) {
         }
 
         schedulePoll(execId, 300)
+
+        // Verify Termux actually started the script within 6 seconds.
+        try {
+            executor.schedule({
+                try {
+                    val current = running[execId]
+                    if (current != null && !current.exitFile.exists() && !current.pidFile.exists() && !current.outFile.exists()) {
+                        val dbRec = repo.getById(execId)
+                        if (dbRec != null && dbRec.status == ExecutionRecord.Status.RUNNING) {
+                            val updated = dbRec.copy(
+                                endTime = System.currentTimeMillis(),
+                                exitCode = -1,
+                                status = ExecutionRecord.Status.FAILED
+                            )
+                            repo.update(updated)
+                            running.remove(execId)
+                            mainHandler.post {
+                                onLiveUpdate?.invoke(
+                                    execId,
+                                    "[Error] Termux did not start the script.\n" +
+                                        "1. allow-external-apps=true set in ~/.termux/termux.properties\n" +
+                                        "2. Termux force-stopped and reopened after setting\n" +
+                                        "3. RUN_COMMAND permission granted\n" +
+                                        "4. Storage access granted to SaMuline"
+                                )
+                                onExecutionFinished?.invoke(execId)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }, 6000, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {}
+
         return execId
     }
 
@@ -233,8 +266,8 @@ class ExecutionManager(private val context: Context) {
     fun getRepository(): HistoryRepository = repo
 
     private fun getExternalExecDir(): File {
-        val base = context.getExternalFilesDir(null) ?: context.filesDir
-        val dir = File(base, "exec")
+        val base = android.os.Environment.getExternalStorageDirectory()
+        val dir = File(base, "SaMuline/exec")
         dir.mkdirs()
         return dir
     }

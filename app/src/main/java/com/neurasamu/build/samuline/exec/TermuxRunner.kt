@@ -18,7 +18,7 @@ object TermuxRunner {
             putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf(scriptFile.absolutePath))
             putExtra("com.termux.RUN_COMMAND_WORKDIR", workDir)
             putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
-            putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "1")
+            putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0")
         }
         context.startService(intent)
     }
