@@ -3,6 +3,9 @@ package com.neurasamu.build.samuline.exec
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.neurasamu.build.samuline.ci.GhaKind
+import com.neurasamu.build.samuline.ci.GitHubActionsWatcher
+import com.neurasamu.build.samuline.data.SaMulinePrefs
 import com.neurasamu.build.samuline.history.ExecutionRecord
 import com.neurasamu.build.samuline.history.HistoryRepository
 import java.io.File
@@ -13,6 +16,7 @@ import java.util.concurrent.TimeUnit
 
 class ExecutionManager(private val context: Context) {
     private val repo = HistoryRepository(context)
+    private val prefs = SaMulinePrefs(context)
     private val executor = Executors.newScheduledThreadPool(2)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = ConcurrentHashMap<String, RunningExec>()
@@ -27,7 +31,10 @@ class ExecutionManager(private val context: Context) {
         val errFile: File,
         val exitFile: File,
         val pwdFile: File,
-        val pidFile: File
+        val pidFile: File,
+        val branchFile: File,
+        var lastGhaKind: GhaKind? = null,
+        var lastGhaSummary: String = ""
     )
 
     fun start(command: String, currentDir: String): String {
@@ -38,23 +45,48 @@ class ExecutionManager(private val context: Context) {
         val errFile = File(execDir, "stderr.log")
         val pidFile = File(execDir, "pid.txt")
         val pwdFile = File(execDir, "pwd.txt")
+        val branchFile = File(execDir, "branch.txt")
         val exitFile = File(execDir, "exit.txt")
 
-        val workDir = if (currentDir.isNotBlank()) currentDir else TermuxRunner.TERMUX_HOME
+        val workDir = if (currentDir.isNotBlank()) currentDir else prefs.termuxHome
         val escaped = workDir.replace("\\", "\\\\").replace("\"", "\\\"")
+
+        val autoWatch = prefs.autoWatch && command.contains("git push") && !command.contains("gh run")
+        val repoCfg = prefs.ghRepo.trim()
 
         val script = StringBuilder().apply {
             append("cd \"")
             append(escaped)
             append("\" 2>/dev/null || cd \"")
-            append(TermuxRunner.TERMUX_HOME)
+            append(prefs.termuxHome)
             append("\"\n")
+            append("export TERM=xterm-256color\n")
+            append("export COLORTERM=truecolor\n")
+            append("export FORCE_COLOR=1\n")
             append("echo \$\$ > \"")
             append(pidFile.absolutePath)
             append("\"\n")
             append("{\n")
             append(command)
-            append("\n} > \"")
+            append("\n")
+            append("__SAMULINE_RC=\$?\n")
+            if (autoWatch) {
+                append("if [ \$__SAMULINE_RC -eq 0 ] && command -v gh >/dev/null 2>&1; then\n")
+                if (repoCfg.isNotEmpty()) {
+                    append("  REPO=\"")
+                    append(repoCfg)
+                    append("\"\n")
+                } else {
+                    append("  REPO=\$(git remote get-url origin 2>/dev/null | sed -E 's#.*github.com[:/]([^/]+/[^/.]+).*#\\1#')\n")
+                }
+                append("  if [ -n \"\$REPO\" ]; then\n")
+                append("    RID=\$(gh run list --repo \"\$REPO\" --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null)\n")
+                append("    if [ -n \"\$RID\" ]; then gh run watch \"\$RID\" --repo \"\$REPO\" --exit-status; fi\n")
+                append("  fi\n")
+                append("fi\n")
+            }
+            append("(exit \$__SAMULINE_RC)\n")
+            append("} > \"")
             append(outFile.absolutePath)
             append("\" 2> \"")
             append(errFile.absolutePath)
@@ -62,6 +94,11 @@ class ExecutionManager(private val context: Context) {
             append("RC=\$?\n")
             append("pwd > \"")
             append(pwdFile.absolutePath)
+            append("\"\n")
+            append("git rev-parse --abbrev-ref HEAD 2>/dev/null > \"")
+            append(branchFile.absolutePath)
+            append("\" || : > \"")
+            append(branchFile.absolutePath)
             append("\"\n")
             append("echo \$RC > \"")
             append(exitFile.absolutePath)
@@ -101,12 +138,12 @@ class ExecutionManager(private val context: Context) {
         )
         repo.insert(record)
 
-        val runningExec = RunningExec(record, outFile, errFile, exitFile, pwdFile, pidFile)
+        val runningExec = RunningExec(record, outFile, errFile, exitFile, pwdFile, pidFile, branchFile)
         running[execId] = runningExec
 
         try {
             ExecutionService.start(context, command)
-            TermuxRunner.run(context, scriptFile, TermuxRunner.TERMUX_HOME)
+            TermuxRunner.run(context, scriptFile, prefs.termuxHome)
         } catch (e: Exception) {
             val failed = record.copy(
                 endTime = System.currentTimeMillis(),
@@ -177,12 +214,25 @@ class ExecutionManager(private val context: Context) {
         val combined = buildCombined(outText, errText)
         mainHandler.post { onLiveUpdate?.invoke(execId, combined) }
 
+        val gha = GitHubActionsWatcher.parse(re.record.command, combined)
+        if (gha != null) {
+            if (gha.kind == GhaKind.RUNNING) {
+                if (re.lastGhaKind != GhaKind.RUNNING || re.lastGhaSummary != gha.summary) {
+                    re.lastGhaKind = GhaKind.RUNNING
+                    re.lastGhaSummary = gha.summary
+                    NotificationHelper.notifyGhaProgress(context, gha, execId)
+                }
+            }
+        }
+
         if (re.exitFile.exists()) {
             try { Thread.sleep(80) } catch (_: Exception) {}
             val finalOut = safeRead(re.outFile)
             val finalErr = safeRead(re.errFile)
             val exitCode = safeRead(re.exitFile).trim().toIntOrNull() ?: -1
             val newWorkDir = safeRead(re.pwdFile).trim()
+            val newBranch = safeRead(re.branchFile).trim()
+            if (newBranch.isNotEmpty()) prefs.lastBranch = newBranch
 
             val current = repo.getById(execId)
             if (current != null && current.status == ExecutionRecord.Status.CANCELLED) {
@@ -211,6 +261,11 @@ class ExecutionManager(private val context: Context) {
 
             val finalCombined = buildCombined(finalOut, finalErr) +
                 "\n\n[Exit code: " + exitCode + "]"
+            val finalGha = GitHubActionsWatcher.parse(updated.command, finalCombined)
+            if (finalGha != null && finalGha.kind != GhaKind.RUNNING) {
+                NotificationHelper.notifyGhaFinished(context, finalGha, execId, updated.command)
+            }
+
             mainHandler.post {
                 onLiveUpdate?.invoke(execId, finalCombined)
                 onExecutionFinished?.invoke(execId)
@@ -253,7 +308,7 @@ class ExecutionManager(private val context: Context) {
                     "  kill -KILL \$PID 2>/dev/null\n" +
                     "fi\n"
                 )
-                TermuxRunner.run(context, killScript, TermuxRunner.TERMUX_HOME)
+                TermuxRunner.run(context, killScript, prefs.termuxHome)
             }
         } catch (_: Exception) {}
 
@@ -271,11 +326,13 @@ class ExecutionManager(private val context: Context) {
 
     fun getCurrentWorkDir(): String {
         return try {
-            repo.getLastWorkDir() ?: TermuxRunner.TERMUX_HOME
+            repo.getLastWorkDir() ?: prefs.termuxHome
         } catch (_: Exception) {
-            TermuxRunner.TERMUX_HOME
+            prefs.termuxHome
         }
     }
+
+    fun getCurrentBranch(): String = prefs.lastBranch
 
     fun getRepository(): HistoryRepository = repo
 

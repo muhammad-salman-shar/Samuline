@@ -1,7 +1,6 @@
 package com.neurasamu.build.samuline.ui
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,28 +9,47 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.neurasamu.build.samuline.history.ExecutionRecord
+import com.neurasamu.build.samuline.history.HistoryHit
+import com.neurasamu.build.samuline.shell.CommandCompatibilityChecker
+import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -60,18 +78,45 @@ fun buildRecordOutput(record: ExecutionRecord): String {
     return sb.toString()
 }
 
+private fun highlightText(text: String, query: String): AnnotatedString {
+    val builder = AnnotatedString.Builder()
+    if (query.isBlank()) {
+        builder.append(text)
+        return builder.toAnnotatedString()
+    }
+    val lower = text.lowercase()
+    val q = query.lowercase()
+    var idx = 0
+    while (true) {
+        val found = lower.indexOf(q, idx)
+        if (found < 0) {
+            builder.append(text.substring(idx))
+            break
+        }
+        if (found > idx) builder.append(text.substring(idx, found))
+        val start = builder.length
+        builder.append(text.substring(found, found + q.length))
+        builder.addStyle(
+            SpanStyle(background = Color(0xFFFFEB3B), color = Color.Black),
+            start,
+            builder.length
+        )
+        idx = found + q.length
+    }
+    return builder.toAnnotatedString()
+}
+
 @Composable
 fun HistoryList(
-    records: List<ExecutionRecord>,
+    hits: List<HistoryHit>,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    searching: Boolean,
     onSelect: (ExecutionRecord) -> Unit,
     onClearHistory: () -> Unit,
     onClose: () -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(16.dp)
-    ) {
+    Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Command History", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.weight(1f))
@@ -79,12 +124,34 @@ fun HistoryList(
                 Icon(Icons.Filled.Delete, contentDescription = "Clear history")
             }
         }
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            placeholder = { Text("Search history and logs", fontSize = 13.sp) },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
+            trailingIcon = {
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { onQueryChange("") }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                    }
+                }
+            },
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+        )
+        if (searching) {
+            Spacer(Modifier.height(4.dp))
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
         Spacer(Modifier.height(8.dp))
-        if (records.isEmpty()) {
-            Text("No history yet.", style = MaterialTheme.typography.bodyMedium)
+        if (hits.isEmpty()) {
+            Text("No history matches.", style = MaterialTheme.typography.bodyMedium)
         } else {
             LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                items(records, key = { it.id }) { rec ->
+                items(hits, key = { it.record.id }) { hit ->
+                    val rec = hit.record
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -92,18 +159,26 @@ fun HistoryList(
                             .padding(vertical = 10.dp)
                     ) {
                         val preview = rec.command.replace("\n", " ").let {
-                            if (it.length > 80) it.substring(0, 80) + "..." else it
+                            if (it.length > 100) it.substring(0, 100) + "..." else it
                         }
                         Text(
-                            text = preview,
+                            text = highlightText(preview, query),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 13.sp
                         )
+                        if (!hit.snippet.isNullOrBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = highlightText("... " + hit.snippet, query),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = Color(0xFFBDBDBD)
+                            )
+                        }
                         Spacer(Modifier.height(2.dp))
-                        val status = rec.status.value
                         val code = rec.exitCode?.let { " exit=" + it } ?: ""
                         Text(
-                            text = DATE_FMT.format(Date(rec.startTime)) + " | " + status + code,
+                            text = DATE_FMT.format(Date(rec.startTime)) + " | " + rec.status.value + code,
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
@@ -119,28 +194,37 @@ fun HistoryDetail(
     onBack: () -> Unit,
     onRerun: (ExecutionRecord) -> Unit
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val output = remember(record.id) { buildRecordOutput(record) }
+    val lines = remember(output) { output.split('\n') }
+    var query by remember(record.id) { mutableStateOf("") }
+    var currentMatch by remember(record.id) { mutableIntStateOf(0) }
+    val matchLineIndices = remember(lines, query) {
+        if (query.isBlank()) emptyList()
+        else lines.mapIndexedNotNull { idx, line -> if (line.contains(query, true)) idx else null }
+    }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(16.dp)
-    ) {
+    LaunchedEffect(matchLineIndices) {
+        if (matchLineIndices.isNotEmpty()) {
+            currentMatch = 0
+            try { listState.animateScrollToItem(matchLineIndices[0]) } catch (_: Exception) {}
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) {
                 Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
             }
             Text("Execution Details", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.weight(1f))
-            IconButton(onClick = {
-                clipboard.setText(AnnotatedString(record.command))
-            }) {
+            IconButton(onClick = { clipboard.setText(AnnotatedString(record.command)) }) {
                 Icon(Icons.Filled.ContentCopy, contentDescription = "Copy command")
             }
-            IconButton(onClick = {
-                clipboard.setText(AnnotatedString(output))
-            }) {
+            IconButton(onClick = { clipboard.setText(AnnotatedString(output)) }) {
                 Icon(Icons.Filled.ContentCopy, contentDescription = "Copy output")
             }
             IconButton(onClick = { onRerun(record) }) {
@@ -148,24 +232,46 @@ fun HistoryDetail(
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        if (record.status == ExecutionRecord.Status.FAILED || (record.exitCode != null && record.exitCode != 0)) {
+            val errText = readFileSafe(record.stderrFile)
+            val outText = readFileSafe(record.stdoutFile)
+            val aiPrompt = remember(record.id) {
+                CommandCompatibilityChecker.buildAiErrorPrompt(
+                    record.command, record.workDir, record.exitCode, errText, outText
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(aiPrompt))
+                }) {
+                    Text("Copy Error for AI", fontSize = 12.sp)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
         Text("Command", style = MaterialTheme.typography.labelMedium)
+        val linkedCommand = remember(record.command) {
+            LinkHandler.annotateLinksFromText(record.command) { lm ->
+                LinkHandler.openLink(context, lm.raw)
+            }
+        }
         SelectionContainer {
             Text(
-                text = record.command,
+                text = linkedCommand,
                 fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp
+                fontSize = 13.sp,
+                modifier = Modifier.fillMaxWidth()
             )
         }
 
-        Spacer(Modifier.height(8.dp))
-        val status = record.status.value
+        Spacer(Modifier.height(6.dp))
         val code = record.exitCode?.toString() ?: "-"
         val dur = if (record.endTime != null) {
             (record.endTime - record.startTime).toString() + " ms"
         } else "-"
         Text(
-            text = "Status: " + status + " | Exit: " + code + " | Duration: " + dur,
+            text = "Status: " + record.status.value + " | Exit: " + code + " | Duration: " + dur,
             style = MaterialTheme.typography.labelSmall
         )
         Text(
@@ -177,18 +283,61 @@ fun HistoryDetail(
             style = MaterialTheme.typography.labelSmall
         )
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it; currentMatch = 0 },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            placeholder = { Text("Search output", fontSize = 12.sp) },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search output") },
+            trailingIcon = {
+                if (query.isNotBlank()) {
+                    val total = matchLineIndices.size
+                    val shown = if (total == 0) 0 else currentMatch + 1
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("$shown / $total", fontSize = 11.sp)
+                        IconButton(onClick = {
+                            if (matchLineIndices.isNotEmpty()) {
+                                currentMatch = (currentMatch - 1 + matchLineIndices.size) % matchLineIndices.size
+                                scope.launch {
+                                    try { listState.animateScrollToItem(matchLineIndices[currentMatch]) } catch (_: Exception) {}
+                                }
+                            }
+                        }) { Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Previous match") }
+                        IconButton(onClick = {
+                            if (matchLineIndices.isNotEmpty()) {
+                                currentMatch = (currentMatch + 1) % matchLineIndices.size
+                                scope.launch {
+                                    try { listState.animateScrollToItem(matchLineIndices[currentMatch]) } catch (_: Exception) {}
+                                }
+                            }
+                        }) { Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Next match") }
+                    }
+                }
+            },
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+        )
+
+        Spacer(Modifier.height(6.dp))
         Text("Output", style = MaterialTheme.typography.labelMedium)
-        SelectionContainer {
-            Text(
-                text = output.ifEmpty { "(empty)" },
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(300.dp)
-                    .verticalScroll(rememberScrollState())
-            )
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxWidth().height(320.dp)
+        ) {
+            itemsIndexed(lines) { _, line ->
+                val linked = remember(line, query) {
+                    val base = highlightText(line, query)
+                    LinkHandler.addLinksToAnnotated(base) { lm ->
+                        LinkHandler.openLink(context, lm.raw)
+                    }
+                }
+                Text(
+                    text = linked,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp
+                )
+            }
         }
     }
 }
