@@ -62,6 +62,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -317,6 +318,8 @@ fun SaMulineApp() {
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.weight(1f))
+
                 IconButton(onClick = {
                     clipboard.setText(AnnotatedString(inputValue.text))
                     statusText = "Input copied"
@@ -342,33 +345,35 @@ fun SaMulineApp() {
                     }
                 }) { Icon(Icons.Filled.History, contentDescription = "Command history") }
 
-                Spacer(Modifier.weight(1f))
-
-                IconButton(onClick = {
-                    val cmd = inputValue.text
-                    if (cmd.isBlank()) return@IconButton
-                    if (!TermuxAvailability.isFullyAvailable(context)) {
-                        statusText = "Termux not ready"
-                        return@IconButton
-                    }
-                    if (!storageGranted) {
-                        statusText = "Storage permission required"
-                        return@IconButton
-                    }
-                    scope.launch {
-                        val execId = withContext(Dispatchers.IO) {
-                            manager.start(cmd, currentWorkDir)
+                if (currentExecId == null) {
+                    TextButton(onClick = {
+                        val cmd = inputValue.text
+                        if (cmd.isBlank()) return@TextButton
+                        if (!TermuxAvailability.isFullyAvailable(context)) {
+                            statusText = "Termux not ready"
+                            return@TextButton
                         }
-                        currentExecId = execId
-                        outputText = ""
-                        statusText = "Running..."
+                        if (!storageGranted) {
+                            statusText = "Storage permission required"
+                            return@TextButton
+                        }
+                        scope.launch {
+                            val execId = withContext(Dispatchers.IO) {
+                                manager.start(cmd, currentWorkDir)
+                            }
+                            currentExecId = execId
+                            outputText = ""
+                            statusText = "Running..."
+                        }
+                    }) {
+                        Text("Run", color = Color.Green)
                     }
-                }) { Icon(Icons.Filled.PlayArrow, contentDescription = "Run command") }
-
-                if (currentExecId != null) {
-                    IconButton(onClick = {
+                } else {
+                    TextButton(onClick = {
                         currentExecId?.let { manager.cancel(it) }
-                    }) { Icon(Icons.Filled.Stop, contentDescription = "Cancel running command") }
+                    }) {
+                        Text("Stop", color = Color.Red)
+                    }
                 }
             }
 
@@ -399,6 +404,8 @@ fun SaMulineApp() {
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.weight(1f))
+
                 IconButton(onClick = {
                     clipboard.setText(AnnotatedString(outputText))
                     statusText = "Output copied"
@@ -408,8 +415,6 @@ fun SaMulineApp() {
                     outputText = ""
                     statusText = "Output cleared"
                 }) { Icon(Icons.Filled.DeleteSweep, contentDescription = "Clear output") }
-
-                Spacer(Modifier.weight(1f))
 
                 IconButton(onClick = {
                     outputFontScale = (outputFontScale - 0.1f).coerceAtLeast(0.5f)
