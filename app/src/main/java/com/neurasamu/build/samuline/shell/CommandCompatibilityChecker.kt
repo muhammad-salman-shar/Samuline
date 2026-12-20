@@ -56,7 +56,7 @@ object CommandCompatibilityChecker {
         if (Regex("""rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(\s|$)""").containsMatchIn(compact) ||
             Regex("""rm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+/(\s|$)""").containsMatchIn(compact) ||
             Regex("""rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+~(\s|$)""").containsMatchIn(compact) ||
-            Regex("""rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+\$HOME(\s|$)""").containsMatchIn(compact)
+            Regex("""rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+\${'$'}HOME(\s|$)""").containsMatchIn(compact)
         ) {
             destructive = true
             destructiveReason = "This command appears to recursively delete the root, home, or HOME directory."
@@ -147,7 +147,7 @@ object CommandCompatibilityChecker {
                 warnings.add(
                     LintWarning(
                         id = "fhs",
-                        message = "Hardcoded Linux FHS path detected; Termux uses $PREFIX.",
+                        message = "Hardcoded Linux FHS path detected; Termux uses \$PREFIX.",
                         suggestion = "Use \$PREFIX/bin/..., \$PREFIX/etc/..., \$TMPDIR, or termux-fix-shebang.",
                         fixedCommand = null
                     )

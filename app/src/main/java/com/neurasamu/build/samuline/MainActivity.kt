@@ -101,6 +101,7 @@ import com.neurasamu.build.samuline.ui.HistoryDetail
 import com.neurasamu.build.samuline.ui.HistoryList
 import com.neurasamu.build.samuline.ui.LinkHandler
 import com.neurasamu.build.samuline.ui.LinkMatch
+import com.neurasamu.build.samuline.ui.readFileSafe
 import com.neurasamu.build.samuline.ui.SingleAction
 import com.neurasamu.build.samuline.ui.SingleActionFab
 import com.neurasamu.build.samuline.ui.applyTextFieldKey
@@ -169,10 +170,10 @@ fun SaMulineApp() {
     val manager = remember { ExecutionManager(context) }
     val repo = remember { manager.getRepository() }
     val scope = rememberCoroutineScope()
-    val terminalBuffer = remember { TerminalBuffer() }
 
     var inputValue by remember { mutableStateOf(TextFieldValue("")) }
     var rawOutputText by remember { mutableStateOf("") }
+    var plainOutputText by remember { mutableStateOf("") }
     var renderedOutput by remember { mutableStateOf(AnnotatedString("No output yet.")) }
     var statusText by remember { mutableStateOf("Ready") }
     var outputFontScale by remember { mutableFloatStateOf(1f) }
@@ -242,6 +243,7 @@ fun SaMulineApp() {
         scope.launch(Dispatchers.Default) {
             val buffer = TerminalBuffer()
             buffer.setRaw(combined)
+            val plain = buffer.toPlainText()
             val plainOrAnnotated = if (liveRender) buffer.toAnnotatedString() else AnnotatedString(combined)
             val links = LinkHandler.findLinks(plainOrAnnotated.text)
             val linked = LinkHandler.addLinksToAnnotated(plainOrAnnotated) { lm ->
@@ -250,6 +252,7 @@ fun SaMulineApp() {
             withContext(Dispatchers.Main) {
                 renderedOutput = linked
                 detectedLinks = links
+                plainOutputText = plain
             }
         }
     }
@@ -310,7 +313,7 @@ fun SaMulineApp() {
 
     fun clearOutputOnly() {
         rawOutputText = ""
-        terminalBuffer.clear()
+        plainOutputText = ""
         renderedOutput = AnnotatedString("No output yet.")
         detectedLinks = emptyList()
         postFixes = emptyList()
@@ -321,7 +324,7 @@ fun SaMulineApp() {
     }
 
     fun copyOutputOnly() {
-        val text = if (liveRender) terminalBuffer.toPlainText() else rawOutputText
+        val text = if (liveRender) plainOutputText else rawOutputText
         if (text.isBlank()) {
             toast(context, "No output to copy")
             statusText = "No output to copy"
@@ -1081,7 +1084,7 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                                 singleAction = SingleAction.COPY
                             }
                             SingleAction.COPY -> {
-                                val text = if (liveRender) terminalBuffer.toPlainText() else rawOutputText
+                                val text = if (liveRender) plainOutputText else rawOutputText
                                 if (text.isBlank()) {
                                     toast(context, "No output to copy")
                                     statusText = "No output to copy"

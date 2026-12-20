@@ -1,6 +1,6 @@
 package com.neurasamu.build.samuline.ui
 
-import androidx.compose.ui.text.TextFieldValue
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextRange
 
 fun applyTextFieldKey(v: TextFieldValue, key: String, alt: Boolean): TextFieldValue {
