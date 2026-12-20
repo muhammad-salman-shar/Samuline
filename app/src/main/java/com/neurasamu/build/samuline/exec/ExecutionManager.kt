@@ -43,7 +43,6 @@ class ExecutionManager(private val context: Context) {
         val workDir = if (currentDir.isNotBlank()) currentDir else TermuxRunner.TERMUX_HOME
         val escaped = workDir.replace("\\", "\\\\").replace("\"", "\\\"")
 
-        // Build script using concatenation to avoid $ interpolation issues with user command
         val script = StringBuilder().apply {
             append("cd \"")
             append(escaped)
@@ -84,6 +83,7 @@ class ExecutionManager(private val context: Context) {
                 stderrFile = errFile.absolutePath
             )
             repo.insert(failed)
+            NotificationHelper.notifyFinished(context, command, "Failed", -1)
             mainHandler.post { onExecutionFinished?.invoke(execId) }
             return execId
         }
@@ -105,6 +105,7 @@ class ExecutionManager(private val context: Context) {
         running[execId] = runningExec
 
         try {
+            ExecutionService.start(context, command)
             TermuxRunner.run(context, scriptFile, TermuxRunner.TERMUX_HOME)
         } catch (e: Exception) {
             val failed = record.copy(
@@ -114,13 +115,14 @@ class ExecutionManager(private val context: Context) {
             )
             repo.update(failed)
             running.remove(execId)
+            if (running.isEmpty()) ExecutionService.stop(context)
+            NotificationHelper.notifyFinished(context, command, "Failed", -1)
             mainHandler.post { onExecutionFinished?.invoke(execId) }
             return execId
         }
 
         schedulePoll(execId, 300)
 
-        // Verify Termux actually started the script within 6 seconds.
         try {
             executor.schedule({
                 try {
@@ -135,12 +137,14 @@ class ExecutionManager(private val context: Context) {
                             )
                             repo.update(updated)
                             running.remove(execId)
+                            if (running.isEmpty()) ExecutionService.stop(context)
+                            NotificationHelper.notifyFinished(context, command, "Failed", -1)
                             mainHandler.post {
                                 onLiveUpdate?.invoke(
                                     execId,
                                     "[Error] Termux did not start the script.\n" +
-                                        "1. allow-external-apps=true set in ~/.termux/termux.properties\n" +
-                                        "2. Termux force-stopped and reopened after setting\n" +
+                                        "1. allow-external-apps=true in ~/.termux/termux.properties\n" +
+                                        "2. Force-stop Termux and reopen once after setting\n" +
                                         "3. RUN_COMMAND permission granted\n" +
                                         "4. Storage access granted to SaMuline"
                                 )
@@ -149,7 +153,7 @@ class ExecutionManager(private val context: Context) {
                         }
                     }
                 } catch (_: Exception) {}
-            }, 6000, TimeUnit.MILLISECONDS)
+            }, 10000, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {}
 
         return execId
@@ -183,6 +187,7 @@ class ExecutionManager(private val context: Context) {
             val current = repo.getById(execId)
             if (current != null && current.status == ExecutionRecord.Status.CANCELLED) {
                 running.remove(execId)
+                if (running.isEmpty()) ExecutionService.stop(context)
                 mainHandler.post { onExecutionFinished?.invoke(execId) }
                 return
             }
@@ -196,6 +201,13 @@ class ExecutionManager(private val context: Context) {
             )
             repo.update(updated)
             running.remove(execId)
+            if (running.isEmpty()) ExecutionService.stop(context)
+            NotificationHelper.notifyFinished(
+                context,
+                updated.command,
+                if (status == ExecutionRecord.Status.SUCCESS) "Success" else "Failed",
+                exitCode
+            )
 
             val finalCombined = buildCombined(finalOut, finalErr) +
                 "\n\n[Exit code: " + exitCode + "]"
@@ -225,6 +237,8 @@ class ExecutionManager(private val context: Context) {
             repo.update(updated)
         }
         running.remove(execId)
+        if (running.isEmpty()) ExecutionService.stop(context)
+        NotificationHelper.notifyFinished(context, re.record.command, "Cancelled", 130)
 
         try {
             if (pid.isNotEmpty()) {

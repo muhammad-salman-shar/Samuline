@@ -99,6 +99,14 @@ private fun hasStoragePermission(context: android.content.Context): Boolean {
     }
 }
 
+private fun hasNotifPermission(context: android.content.Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+}
+
 private sealed class HistorySheetState {
     object Closed : HistorySheetState()
     object List : HistorySheetState()
@@ -128,6 +136,7 @@ fun SaMulineApp() {
     var termuxInstalled by remember { mutableStateOf(TermuxAvailability.isTermuxInstalled(context)) }
     var permGranted by remember { mutableStateOf(TermuxAvailability.hasRunCommandPermission(context)) }
     var storageGranted by remember { mutableStateOf(hasStoragePermission(context)) }
+    var notifGranted by remember { mutableStateOf(hasNotifPermission(context)) }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -139,12 +148,19 @@ fun SaMulineApp() {
         ActivityResultContracts.StartActivityForResult()
     ) {
         storageGranted = hasStoragePermission(context)
+        notifGranted = hasNotifPermission(context)
     }
 
     val storagePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         storageGranted = granted
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notifGranted = granted
     }
 
     LaunchedEffect(Unit) {
@@ -257,6 +273,31 @@ fun SaMulineApp() {
                                 }
                             }) { Text("Grant") }
                             TextButton(onClick = { storageGranted = hasStoragePermission(context) }) {
+                                Text("Refresh")
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifGranted) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("Notification permission", style = MaterialTheme.typography.titleSmall)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Allow notifications to see running status and command results.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                try {
+                                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } catch (_: Exception) {}
+                            }) { Text("Allow") }
+                            TextButton(onClick = { notifGranted = hasNotifPermission(context) }) {
                                 Text("Refresh")
                             }
                         }
