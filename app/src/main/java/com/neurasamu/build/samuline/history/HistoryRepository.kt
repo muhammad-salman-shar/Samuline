@@ -1,0 +1,86 @@
+package com.neurasamu.build.samuline.history
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+
+class HistoryRepository(context: Context) {
+    private val db = HistoryDatabase(context)
+
+    fun insert(record: ExecutionRecord) {
+        val values = ContentValues().apply {
+            put("id", record.id)
+            put("command", record.command)
+            put("work_dir", record.workDir)
+            put("start_time", record.startTime)
+            put("end_time", record.endTime)
+            put("exit_code", record.exitCode)
+            put("status", record.status.value)
+            put("stdout_file", record.stdoutFile)
+            put("stderr_file", record.stderrFile)
+        }
+        db.writableDatabase.insert("executions", null, values)
+    }
+
+    fun update(record: ExecutionRecord) {
+        val values = ContentValues().apply {
+            put("command", record.command)
+            put("work_dir", record.workDir)
+            put("start_time", record.startTime)
+            put("end_time", record.endTime)
+            put("exit_code", record.exitCode)
+            put("status", record.status.value)
+            put("stdout_file", record.stdoutFile)
+            put("stderr_file", record.stderrFile)
+        }
+        db.writableDatabase.update("executions", values, "id = ?", arrayOf(record.id))
+    }
+
+    fun getById(id: String): ExecutionRecord? {
+        db.readableDatabase.rawQuery(
+            "SELECT * FROM executions WHERE id = ?", arrayOf(id)
+        ).use { c ->
+            if (c.moveToFirst()) return readRecord(c)
+        }
+        return null
+    }
+
+    fun getAll(): List<ExecutionRecord> {
+        val list = mutableListOf<ExecutionRecord>()
+        db.readableDatabase.rawQuery(
+            "SELECT * FROM executions ORDER BY start_time DESC", null
+        ).use { c ->
+            while (c.moveToNext()) list.add(readRecord(c))
+        }
+        return list
+    }
+
+    fun deleteAll() {
+        db.writableDatabase.delete("executions", null, null)
+    }
+
+    fun getLastWorkDir(): String? {
+        db.readableDatabase.rawQuery(
+            "SELECT work_dir FROM executions ORDER BY start_time DESC LIMIT 1", null
+        ).use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+        return null
+    }
+
+    private fun readRecord(c: Cursor): ExecutionRecord {
+        val endIdx = c.getColumnIndexOrThrow("end_time")
+        val exitIdx = c.getColumnIndexOrThrow("exit_code")
+        return ExecutionRecord(
+            id = c.getString(c.getColumnIndexOrThrow("id")),
+            command = c.getString(c.getColumnIndexOrThrow("command")),
+            workDir = c.getString(c.getColumnIndexOrThrow("work_dir")),
+            startTime = c.getLong(c.getColumnIndexOrThrow("start_time")),
+            endTime = if (c.isNull(endIdx)) null else c.getLong(endIdx),
+            exitCode = if (c.isNull(exitIdx)) null else c.getInt(exitIdx),
+            status = ExecutionRecord.Status.from(c.getString(c.getColumnIndexOrThrow("status"))),
+            stdoutFile = c.getString(c.getColumnIndexOrThrow("stdout_file")),
+            stderrFile = c.getString(c.getColumnIndexOrThrow("stderr_file"))
+        )
+    }
+}
