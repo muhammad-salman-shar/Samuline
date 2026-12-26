@@ -13,9 +13,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,16 +26,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.KeyboardArrowRight
@@ -66,18 +70,23 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
@@ -101,14 +110,17 @@ import com.neurasamu.build.samuline.ui.HistoryDetail
 import com.neurasamu.build.samuline.ui.HistoryList
 import com.neurasamu.build.samuline.ui.LinkHandler
 import com.neurasamu.build.samuline.ui.LinkMatch
-import com.neurasamu.build.samuline.ui.readFileSafe
 import com.neurasamu.build.samuline.ui.SingleAction
 import com.neurasamu.build.samuline.ui.SingleActionFab
 import com.neurasamu.build.samuline.ui.applyTextFieldKey
+import com.neurasamu.build.samuline.ui.readFileSafe
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private const val MAX_DISPLAY_LINES = 600
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -171,10 +183,22 @@ fun SaMulineApp() {
     val repo = remember { manager.getRepository() }
     val scope = rememberCoroutineScope()
 
+    val combinedChannel = remember { Channel<String>(Channel.CONFLATED) }
+    val fullCombinedHolder = remember { arrayOf("") }
+    val fullPlainHolder = remember { arrayOf("") }
+    val reprocessFlag = remember { booleanArrayOf(false) }
+    val detectedLinksHolder = remember { arrayOf<List<LinkMatch>>(emptyList()) }
+
     var inputValue by remember { mutableStateOf(TextFieldValue("")) }
-    var rawOutputText by remember { mutableStateOf("") }
-    var plainOutputText by remember { mutableStateOf("") }
-    var renderedOutput by remember { mutableStateOf(AnnotatedString("No output yet.")) }
+    val inputLineCount by remember {
+        derivedStateOf {
+            val t = inputValue.text
+            if (t.isEmpty()) 0 else t.count { it == '\n' } + 1
+        }
+    }
+    var displayLines by remember { mutableStateOf<List<AnnotatedString>>(emptyList()) }
+    var outputLineCount by remember { mutableIntStateOf(0) }
+    var hasLinks by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("Ready") }
     var outputFontScale by remember { mutableFloatStateOf(1f) }
     var currentExecId by remember { mutableStateOf<String?>(null) }
@@ -185,9 +209,12 @@ fun SaMulineApp() {
     var liveRender by remember { mutableStateOf(prefs.liveRender) }
     var extraKeysExpanded by remember { mutableStateOf(prefs.extraKeysExpanded) }
     var compatHints by remember { mutableStateOf(prefs.compatHints) }
+    var fabFloating by remember { mutableStateOf(prefs.fabFloating) }
+    var fabOffset by remember { mutableStateOf(Offset(prefs.fabX, prefs.fabY)) }
     var ctrlLatched by remember { mutableStateOf(false) }
     var altLatched by remember { mutableStateOf(false) }
     var singleAction by remember { mutableStateOf(SingleAction.PASTE) }
+    var pendingSingleCopy by remember { mutableStateOf(false) }
 
     var historyHits by remember { mutableStateOf<List<HistoryHit>>(emptyList()) }
     var historyQuery by remember { mutableStateOf("") }
@@ -209,8 +236,8 @@ fun SaMulineApp() {
     var settingsOpen by remember { mutableStateOf(false) }
     var confirmExitRunning by remember { mutableStateOf(false) }
     var linksSheetOpen by remember { mutableStateOf(false) }
-    var detectedLinks by remember { mutableStateOf<List<LinkMatch>>(emptyList()) }
 
+    val outputListState = rememberLazyListState()
     val pendingCommandFlow by PendingCommand.command.collectAsState()
     val pendingExecIdFlow by PendingCommand.executionId.collectAsState()
 
@@ -233,32 +260,66 @@ fun SaMulineApp() {
         ActivityResultContracts.RequestPermission()
     ) { granted -> notifGranted = granted }
 
-    fun updateRenderedOutput() {
-        val combined = rawOutputText
-        if (combined.isEmpty()) {
-            renderedOutput = AnnotatedString("No output yet.")
-            detectedLinks = emptyList()
-            return
-        }
-        scope.launch(Dispatchers.Default) {
-            val buffer = TerminalBuffer()
-            buffer.setRaw(combined)
-            val plain = buffer.toPlainText()
-            val plainOrAnnotated = if (liveRender) buffer.toAnnotatedString() else AnnotatedString(combined)
-            val links = LinkHandler.findLinks(plainOrAnnotated.text)
-            val linked = LinkHandler.addLinksToAnnotated(plainOrAnnotated) { lm ->
-                LinkHandler.openLink(context, lm.raw)
+    // Single-threaded incremental output processor via conflated channel
+    LaunchedEffect(Unit) {
+        val terminal = TerminalBuffer()
+        var lastProcessed = ""
+        var lastLive = liveRender
+        for (combined in combinedChannel) {
+            val forceFull = reprocessFlag[0] || lastProcessed.isEmpty() ||
+                !combined.startsWith(lastProcessed) || lastLive != liveRender
+            if (forceFull) {
+                reprocessFlag[0] = false
+                lastLive = liveRender
+                terminal.setRaw(combined)
+            } else if (combined.length > lastProcessed.length) {
+                terminal.feed(combined.substring(lastProcessed.length))
             }
+            lastProcessed = combined
+            fullCombinedHolder[0] = combined
+
+            val processed = withContext(Dispatchers.Default) {
+                val plain: String
+                val linesToShow: List<AnnotatedString>
+                val totalLines: Int
+                if (liveRender) {
+                    plain = terminal.toPlainText()
+                    totalLines = terminal.lineCount
+                    linesToShow = terminal.toAnnotatedLines(limit = MAX_DISPLAY_LINES)
+                } else {
+                    plain = combined
+                    val rawLines = if (combined.isEmpty()) emptyList() else combined.split('\n')
+                    totalLines = if (combined.isEmpty()) 0 else rawLines.size
+                    val start = maxOf(0, rawLines.size - MAX_DISPLAY_LINES)
+                    linesToShow = rawLines.subList(start, rawLines.size).map { AnnotatedString(it) }
+                }
+                val displayText = linesToShow.joinToString("\n") { it.text }
+                val links = LinkHandler.findLinks(displayText)
+                val linked = linesToShow.map { base ->
+                    LinkHandler.addLinksToAnnotated(base) { lm -> LinkHandler.openLink(context, lm.raw) }
+                }
+                Triple(plain, linked, Pair(totalLines, links))
+            }
+            fullPlainHolder[0] = processed.first
+            val linked = processed.second
+            val totalLines = processed.third.first
+            val links = processed.third.second
+            detectedLinksHolder[0] = links
             withContext(Dispatchers.Main) {
-                renderedOutput = linked
-                detectedLinks = links
-                plainOutputText = plain
+                val wasAtBottom = !outputListState.canScrollForward
+                displayLines = linked
+                outputLineCount = totalLines
+                hasLinks = links.isNotEmpty()
+                if (wasAtBottom && linked.isNotEmpty()) {
+                    try { outputListState.scrollToItem(linked.lastIndex) } catch (_: Exception) {}
+                }
             }
         }
     }
 
-    LaunchedEffect(rawOutputText, liveRender) {
-        updateRenderedOutput()
+    LaunchedEffect(liveRender) {
+        reprocessFlag[0] = true
+        combinedChannel.trySend(fullCombinedHolder[0])
     }
 
     // History debounced search
@@ -270,7 +331,6 @@ fun SaMulineApp() {
         historySearching = false
     }
 
-    // Prompt badge updates
     LaunchedEffect(currentExecId) {
         if (currentExecId == null) {
             currentWorkDir = manager.getCurrentWorkDir()
@@ -278,26 +338,11 @@ fun SaMulineApp() {
         }
     }
 
-    // Single mode state adjustments when typing/pasting manually
-    LaunchedEffect(inputValue.text, buttonMode) {
-        if (buttonMode != "SINGLE") return@LaunchedEffect
-        if (currentExecId != null) {
-            singleAction = SingleAction.STOP
-        } else if (inputValue.text.isBlank() && singleAction == SingleAction.RUN && pendingRunCommand == null) {
-            singleAction = SingleAction.PASTE
-        } else if (inputValue.text.isNotBlank() && singleAction == SingleAction.PASTE) {
-            singleAction = SingleAction.RUN
-        }
-    }
-
-    // Pending notification intents
     LaunchedEffect(pendingExecIdFlow) {
         val id = pendingExecIdFlow
         if (id != null) {
             val rec = withContext(Dispatchers.IO) { repo.getById(id) }
-            if (rec != null) {
-                historySheet = HistorySheetState.Detail(rec)
-            }
+            if (rec != null) historySheet = HistorySheetState.Detail(rec)
             PendingCommand.executionId.value = null
         }
     }
@@ -306,16 +351,20 @@ fun SaMulineApp() {
         val cmd = pendingCommandFlow
         if (cmd != null) {
             inputValue = TextFieldValue(cmd)
-            singleAction = SingleAction.RUN
+            if (buttonMode == "SINGLE") singleAction = SingleAction.RUN
             PendingCommand.command.value = null
         }
     }
 
     fun clearOutputOnly() {
-        rawOutputText = ""
-        plainOutputText = ""
-        renderedOutput = AnnotatedString("No output yet.")
-        detectedLinks = emptyList()
+        fullCombinedHolder[0] = ""
+        fullPlainHolder[0] = ""
+        reprocessFlag[0] = true
+        combinedChannel.trySend("")
+        displayLines = emptyList()
+        outputLineCount = 0
+        hasLinks = false
+        detectedLinksHolder[0] = emptyList()
         postFixes = emptyList()
     }
 
@@ -323,16 +372,17 @@ fun SaMulineApp() {
         inputValue = TextFieldValue("")
     }
 
-    fun copyOutputOnly() {
-        val text = if (liveRender) plainOutputText else rawOutputText
+    fun copyOutputOnly(): Boolean {
+        val text = fullPlainHolder[0]
         if (text.isBlank()) {
             toast(context, "No output to copy")
             statusText = "No output to copy"
-        } else {
-            clipboard.setText(AnnotatedString(text))
-            toast(context, "Output copied")
-            statusText = "Output copied"
+            return false
         }
+        clipboard.setText(AnnotatedString(text))
+        toast(context, "Output copied")
+        statusText = "Output copied"
+        return true
     }
 
     fun runRealCommand(cmd: String) {
@@ -346,12 +396,18 @@ fun SaMulineApp() {
             toast(context, "Storage permission required")
             return
         }
+        pendingSingleCopy = false
         scope.launch {
-            val execId = withContext(Dispatchers.IO) {
-                manager.start(cmd, currentWorkDir)
-            }
+            val execId = withContext(Dispatchers.IO) { manager.start(cmd, currentWorkDir) }
             currentExecId = execId
-            rawOutputText = ""
+            fullCombinedHolder[0] = ""
+            fullPlainHolder[0] = ""
+            reprocessFlag[0] = true
+            combinedChannel.trySend("")
+            displayLines = emptyList()
+            outputLineCount = 0
+            hasLinks = false
+            detectedLinksHolder[0] = emptyList()
             postFixes = emptyList()
             statusText = "Running..."
             if (buttonMode == "SINGLE") singleAction = SingleAction.STOP
@@ -422,7 +478,8 @@ fun SaMulineApp() {
                 if (buttonMode == "SINGLE") singleAction = SingleAction.PASTE
             }
             "pwd" -> {
-                rawOutputText = currentWorkDir + "\n"
+                fullCombinedHolder[0] = currentWorkDir + "\n"
+                combinedChannel.trySend(currentWorkDir + "\n")
                 statusText = "PWD"
                 clearInputOnly()
                 if (buttonMode == "SINGLE") singleAction = SingleAction.COPY
@@ -476,7 +533,7 @@ fun SaMulineApp() {
                 if (buttonMode == "SINGLE") singleAction = SingleAction.PASTE
             }
             "help" -> {
-                rawOutputText = """
+                val helpText = """
 Available SaMuline built-ins:
   cd [path]        Change working directory (cd, cd ~, cd -, cd /path)
   pwd              Show full current working directory
@@ -491,8 +548,10 @@ Available SaMuline built-ins:
   help | :help     Show this help
   open <target>    Open URL/file natively (xdg-open/open/start/termux-open-url/termux-open)
   exit | quit | :q Exit SaMuline (prompts if command is running)
-Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
+Tip: Prefix with backslash to send a built-in name to real bash.
 """.trimIndent() + "\n"
+                fullCombinedHolder[0] = helpText
+                combinedChannel.trySend(helpText)
                 clearInputOnly()
                 if (buttonMode == "SINGLE") singleAction = SingleAction.COPY
             }
@@ -530,7 +589,8 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
     DisposableEffect(Unit) {
         manager.onLiveUpdate = { execId, output ->
             if (execId == currentExecId) {
-                rawOutputText = output
+                fullCombinedHolder[0] = output
+                combinedChannel.trySend(output)
             }
         }
         manager.onExecutionFinished = { execId ->
@@ -544,34 +604,38 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                             ExecutionRecord.Status.CANCELLED -> "Cancelled"
                             ExecutionRecord.Status.RUNNING -> "Running"
                         }
-                        val cdFrom = pendingCdFromDir
-                        if (rec.command.trim().startsWith("cd ") && rec.status == ExecutionRecord.Status.SUCCESS) {
-                            if (rec.workDir.isNotBlank()) {
-                                val old = cdFrom ?: currentWorkDir
+                        val cdCmd = rec.command.trim().startsWith("cd ")
+                        if (cdCmd) {
+                            if (rec.status == ExecutionRecord.Status.SUCCESS && rec.workDir.isNotBlank()) {
+                                val old = pendingCdFromDir ?: currentWorkDir
                                 prefs.prevWorkDir = old
                                 currentWorkDir = rec.workDir
                                 prefs.addRecentDir(rec.workDir)
                                 currentBranch = manager.getCurrentBranch()
                             }
                             pendingCdFromDir = null
-                            if (buttonMode == "SINGLE") singleAction = SingleAction.PASTE
+                            if (buttonMode == "SINGLE") {
+                                singleAction = if (rec.status == ExecutionRecord.Status.SUCCESS) SingleAction.PASTE else SingleAction.COPY
+                            }
                         } else {
                             if (rec.workDir.isNotBlank()) currentWorkDir = rec.workDir
                             currentBranch = manager.getCurrentBranch()
-
                             if (rec.status == ExecutionRecord.Status.FAILED || (rec.exitCode != null && rec.exitCode != 0)) {
                                 val err = readFileSafe(rec.stderrFile)
                                 val out = readFileSafe(rec.stdoutFile)
-                                val fixes = withContext(Dispatchers.Default) {
+                                postFixes = withContext(Dispatchers.Default) {
                                     CommandCompatibilityChecker.analyzeFailure(
                                         rec.command, rec.workDir, rec.exitCode, err, out
                                     )
                                 }
-                                postFixes = fixes
                             } else {
                                 postFixes = emptyList()
                             }
-                            if (buttonMode == "SINGLE") singleAction = SingleAction.COPY
+                            if (buttonMode == "SINGLE") {
+                                singleAction = SingleAction.COPY
+                            } else {
+                                pendingSingleCopy = true
+                            }
                         }
                     }
                     currentExecId = null
@@ -596,17 +660,41 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
         return if (branch.isNotBlank()) "\$ $display · $branch" else "\$ $display"
     }
 
+    fun setInputFromPaste(text: String) {
+        inputValue = TextFieldValue(text)
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("SaMuline", fontFamily = FontFamily.Monospace) },
                 actions = {
+                    if (buttonMode == "SINGLE") {
+                        IconButton(onClick = {
+                            fabFloating = !fabFloating
+                            prefs.fabFloating = fabFloating
+                            if (fabFloating) {
+                                if (prefs.fabX >= 0f && prefs.fabY >= 0f) {
+                                    fabOffset = Offset(prefs.fabX, prefs.fabY)
+                                } else {
+                                    fabOffset = Offset(-1f, -1f)
+                                }
+                            }
+                        }) {
+                            Icon(
+                                Icons.Filled.DragIndicator,
+                                contentDescription = "Toggle floating button",
+                                tint = if (fabFloating) Color(0xFF4DD0E1) else Color.Unspecified
+                            )
+                        }
+                    }
                     IconButton(onClick = {
                         buttonMode = if (buttonMode == "MULTI") "SINGLE" else "MULTI"
                         prefs.buttonMode = buttonMode
                         if (buttonMode == "SINGLE") {
                             singleAction = when {
                                 currentExecId != null -> SingleAction.STOP
+                                pendingSingleCopy && fullPlainHolder[0].isNotBlank() -> SingleAction.COPY
                                 inputValue.text.isNotBlank() -> SingleAction.RUN
                                 else -> SingleAction.PASTE
                             }
@@ -622,7 +710,27 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
             )
         }
     ) { padding ->
-        Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.padding(padding).fillMaxSize()) {
+            val density = LocalDensity.current
+            val maxWpx = with(density) { maxWidth.toPx() }
+            val maxHpx = with(density) { maxHeight.toPx() }
+            val fabWPx = with(density) { 150.dp.toPx() }
+            val fabHPx = with(density) { 64.dp.toPx() }
+
+            LaunchedEffect(fabFloating, maxWidth, maxHeight) {
+                if (fabFloating) {
+                    val maxX = (maxWpx - fabWPx).coerceAtLeast(0f)
+                    val maxY = (maxHpx - fabHPx).coerceAtLeast(0f)
+                    if (fabOffset.x < 0f || fabOffset.y < 0f) {
+                        fabOffset = Offset(maxX, maxY)
+                    } else {
+                        fabOffset = Offset(fabOffset.x.coerceIn(0f, maxX), fabOffset.y.coerceIn(0f, maxY))
+                    }
+                    prefs.fabX = fabOffset.x
+                    prefs.fabY = fabOffset.y
+                }
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -726,16 +834,21 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                     Spacer(Modifier.height(8.dp))
                 }
 
-                // INPUT Header + Dynamic Prompt Badge
+                // INPUT Header + Line Counter + Prompt Badge
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("INPUT", style = MaterialTheme.typography.labelMedium)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Lines: $inputLineCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF9E9E9E)
+                    )
                     Spacer(Modifier.weight(1f))
                     Text(
                         text = statusText,
                         style = MaterialTheme.typography.labelSmall,
                         maxLines = 1
                     )
-                    Spacer(Modifier.padding(start = 6.dp))
                     TextButton(
                         onClick = { promptSheetOpen = true },
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp)
@@ -793,11 +906,11 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                 OutlinedTextField(
                     value = inputValue,
                     onValueChange = { newVal ->
-                        if (ctrlLatched && buttonMode == "SINGLE" || ctrlLatched) {
+                        if (ctrlLatched) {
                             val oldText = inputValue.text
                             val newText = newVal.text
                             if (newText.length == oldText.length + 1) {
-                                val added = newText.substring(0, oldText.length + 1).lastOrNull()
+                                val added = newText.lastOrNull()
                                 when (added) {
                                     'a' -> {
                                         inputValue = inputValue.copy(
@@ -831,8 +944,12 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                             }
                         }
                         inputValue = newVal
-                        if (newVal.text.isNotBlank() && buttonMode == "SINGLE" && singleAction == SingleAction.PASTE) {
-                            singleAction = SingleAction.RUN
+                        if (buttonMode == "SINGLE") {
+                            if (singleAction == SingleAction.PASTE && newVal.text.isNotEmpty()) {
+                                singleAction = SingleAction.RUN
+                            } else if (singleAction == SingleAction.RUN && newVal.text.isEmpty()) {
+                                singleAction = SingleAction.PASTE
+                            }
                         }
                     },
                     modifier = Modifier
@@ -855,7 +972,7 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                         Column(modifier = Modifier.padding(10.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Filled.Error, contentDescription = "Warning", tint = Color(0xFFFFB300))
-                                Spacer(Modifier.padding(start = 6.dp))
+                                Spacer(Modifier.width(6.dp))
                                 Text("Termux Compatibility", style = MaterialTheme.typography.labelLarge)
                             }
                             lintWarnings.forEach { w ->
@@ -890,7 +1007,7 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                 }
 
                 // Device auth chip
-                val deviceAuth = remember(rawOutputText) { LinkHandler.detectDeviceAuth(rawOutputText) }
+                val deviceAuth = remember(fullCombinedHolder[0]) { LinkHandler.detectDeviceAuth(fullCombinedHolder[0]) }
                 if (deviceAuth != null) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
@@ -902,7 +1019,7 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                             statusText = "Copied code ${deviceAuth.code}"
                         }) {
                             Icon(Icons.Filled.Link, contentDescription = "Open device login")
-                            Spacer(Modifier.padding(start = 4.dp))
+                            Spacer(Modifier.width(4.dp))
                             Text("Copy Code (${deviceAuth.code}) & Open")
                         }
                     }
@@ -914,6 +1031,12 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("OUTPUT", style = MaterialTheme.typography.labelMedium)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Lines: $outputLineCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF9E9E9E)
+                    )
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = {
                         liveRender = !liveRender
@@ -922,7 +1045,7 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                     }) {
                         Text(if (liveRender) "Live Render" else "Raw Log", fontSize = 11.sp)
                     }
-                    if (detectedLinks.isNotEmpty()) {
+                    if (hasLinks) {
                         IconButton(onClick = { linksSheetOpen = true }) {
                             Icon(Icons.Filled.Link, contentDescription = "Detected links")
                         }
@@ -966,7 +1089,7 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                         Column(modifier = Modifier.padding(10.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Filled.Error, contentDescription = "Error", tint = Color(0xFFE53935))
-                                Spacer(Modifier.padding(start = 6.dp))
+                                Spacer(Modifier.width(6.dp))
                                 Text("Suggested Fixes", style = MaterialTheme.typography.labelLarge)
                             }
                             postFixes.forEach { fix ->
@@ -992,8 +1115,8 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                                         inputValue.text.ifBlank { "command" },
                                         currentWorkDir,
                                         null,
-                                        rawOutputText,
-                                        rawOutputText
+                                        fullPlainHolder[0],
+                                        fullPlainHolder[0]
                                     )
                                     clipboard.setText(AnnotatedString(aiPrompt))
                                     toast(context, "Error prompt copied")
@@ -1008,24 +1131,52 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .pointerInput(Unit) {
-                            detectTransformGestures { _, _, zoom, _ ->
-                                outputFontScale = (outputFontScale * zoom).coerceIn(0.5f, 2.5f)
-                            }
-                        }
-                        .verticalScroll(rememberScrollState())
                 ) {
                     SelectionContainer {
-                        Text(
-                            text = renderedOutput,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = (13 * outputFontScale).sp
-                        )
+                        LazyColumn(
+                            state = outputListState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            if (event.changes.size >= 2) {
+                                                val zoom = event.calculateZoom()
+                                                if (zoom != 1f) {
+                                                    outputFontScale = (outputFontScale * zoom).coerceIn(0.5f, 2.5f)
+                                                    event.changes.forEach { it.consume() }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                        ) {
+                            if (outputLineCount > MAX_DISPLAY_LINES) {
+                                item(key = "trunc-notice") {
+                                    Text(
+                                        "[Showing last $MAX_DISPLAY_LINES of $outputLineCount lines - full output preserved for Copy/History]",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = (11 * outputFontScale).sp,
+                                        color = Color(0xFF9E9E9E),
+                                        modifier = Modifier.padding(vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            itemsIndexed(displayLines) { _, line ->
+                                Text(
+                                    text = line,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = (13 * outputFontScale).sp,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            // Extra Keys Side Bar (left edge)
+            // Extra Keys Side Bar
             ExtraKeysSideBar(
                 expanded = extraKeysExpanded,
                 ctrlLatched = ctrlLatched,
@@ -1038,7 +1189,10 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                     when (key) {
                         "CTRL" -> ctrlLatched = !ctrlLatched
                         "ALT" -> altLatched = !altLatched
-                        "ESC" -> { ctrlLatched = false; altLatched = false }
+                        "ESC" -> {
+                            ctrlLatched = false
+                            altLatched = false
+                        }
                         "^C" -> {
                             if (currentExecId != null) {
                                 currentExecId?.let { manager.cancel(it) }
@@ -1055,56 +1209,80 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
                 modifier = Modifier.align(Alignment.CenterStart).padding(top = 120.dp)
             )
 
-            // Single Mode FAB bottom-right
+            // Single Mode Action Button (anchored or floating draggable)
             if (buttonMode == "SINGLE") {
-                SingleActionFab(
-                    state = singleAction,
-                    onClick = {
-                        when (singleAction) {
-                            SingleAction.PASTE -> {
-                                val pasted = clipboard.getText()?.text ?: ""
-                                if (pasted.isBlank()) {
-                                    toast(context, "Clipboard empty")
-                                    statusText = "Clipboard empty"
-                                } else {
-                                    inputValue = TextFieldValue(pasted)
-                                    singleAction = SingleAction.RUN
-                                    statusText = "Pasted"
-                                }
-                            }
-                            SingleAction.RUN -> {
-                                if (inputValue.text.isBlank()) {
-                                    singleAction = SingleAction.PASTE
-                                } else {
-                                    submitCommand(inputValue.text)
-                                }
-                            }
-                            SingleAction.STOP -> {
-                                currentExecId?.let { manager.cancel(it) }
-                                singleAction = SingleAction.COPY
-                            }
-                            SingleAction.COPY -> {
-                                val text = if (liveRender) plainOutputText else rawOutputText
-                                if (text.isBlank()) {
-                                    toast(context, "No output to copy")
-                                    statusText = "No output to copy"
-                                } else {
-                                    clipboard.setText(AnnotatedString(text))
-                                    toast(context, "Output copied")
-                                    statusText = "Output copied"
-                                }
-                                singleAction = SingleAction.CLEAR_ALL
-                            }
-                            SingleAction.CLEAR_ALL -> {
-                                clearInputOnly()
-                                clearOutputOnly()
-                                singleAction = SingleAction.PASTE
-                                statusText = "Cleared"
+                val onFabClick: () -> Unit = {
+                    when (singleAction) {
+                        SingleAction.PASTE -> {
+                            val pasted = clipboard.getText()?.text ?: ""
+                            if (pasted.isBlank()) {
+                                toast(context, "Clipboard empty")
+                                statusText = "Clipboard empty"
+                            } else {
+                                inputValue = TextFieldValue(pasted)
+                                singleAction = SingleAction.RUN
+                                statusText = "Pasted"
                             }
                         }
-                    },
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
-                )
+                        SingleAction.RUN -> {
+                            if (inputValue.text.isBlank()) {
+                                singleAction = SingleAction.PASTE
+                            } else {
+                                submitCommand(inputValue.text)
+                            }
+                        }
+                        SingleAction.STOP -> {
+                            currentExecId?.let { manager.cancel(it) }
+                            singleAction = SingleAction.COPY
+                        }
+                        SingleAction.COPY -> {
+                            copyOutputOnly()
+                            singleAction = SingleAction.CLEAR_ALL
+                        }
+                        SingleAction.CLEAR_ALL -> {
+                            clearInputOnly()
+                            clearOutputOnly()
+                            singleAction = SingleAction.PASTE
+                            statusText = "Cleared"
+                        }
+                    }
+                }
+
+                if (fabFloating) {
+                    SingleActionFab(
+                        state = singleAction,
+                        onClick = onFabClick,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .graphicsLayer {
+                                translationX = fabOffset.x
+                                translationY = fabOffset.y
+                            }
+                            .pointerInput(fabFloating, maxWpx, maxHpx) {
+                                detectDragGestures(
+                                    onDrag = { change, drag ->
+                                        change.consume()
+                                        val maxX = (maxWpx - fabWPx).coerceAtLeast(0f)
+                                        val maxY = (maxHpx - fabHPx).coerceAtLeast(0f)
+                                        fabOffset = Offset(
+                                            (fabOffset.x + drag.x).coerceIn(0f, maxX),
+                                            (fabOffset.y + drag.y).coerceIn(0f, maxY)
+                                        )
+                                    },
+                                    onDragEnd = {
+                                        prefs.fabX = fabOffset.x
+                                        prefs.fabY = fabOffset.y
+                                    }
+                                )
+                            }
+                    )
+                } else {
+                    SingleActionFab(
+                        state = singleAction,
+                        onClick = onFabClick,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+                    )
+                }
             }
         }
     }
@@ -1268,11 +1446,12 @@ Tip: Prefix with \ to send a built-in name to real bash (e.g., \clear).
 
     // Links contextual sheet
     if (linksSheetOpen) {
+        val links = detectedLinksHolder[0]
         ModalBottomSheet(onDismissRequest = { linksSheetOpen = false }) {
             Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
                 Text("Detected Links", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
-                detectedLinks.forEach { lm ->
+                links.forEach { lm ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)

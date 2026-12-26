@@ -23,6 +23,18 @@ class SaMulinePrefs(context: Context) {
         get() = prefs.getBoolean("compat_hints", true)
         set(v) { prefs.edit().putBoolean("compat_hints", v).apply() }
 
+    var fabFloating: Boolean
+        get() = prefs.getBoolean("fab_floating", false)
+        set(v) { prefs.edit().putBoolean("fab_floating", v).apply() }
+
+    var fabX: Float
+        get() = prefs.getFloat("fab_x", -1f)
+        set(v) { prefs.edit().putFloat("fab_x", v).apply() }
+
+    var fabY: Float
+        get() = prefs.getFloat("fab_y", -1f)
+        set(v) { prefs.edit().putFloat("fab_y", v).apply() }
+
     var termuxHome: String
         get() = prefs.getString("termux_home", "/data/data/com.termux/files/home")
             ?: "/data/data/com.termux/files/home"

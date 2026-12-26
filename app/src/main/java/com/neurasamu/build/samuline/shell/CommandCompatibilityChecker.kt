@@ -15,7 +15,7 @@ data class LintResult(
 
 data class FixSuggestion(
     val title: String,
-    val actionLabel: String,
+    val actionLabel: String?,
     val suggestedCommand: String?,
     val explanation: String
 )
@@ -51,7 +51,6 @@ object CommandCompatibilityChecker {
         val trimmed = command.trim()
         if (trimmed.isEmpty()) return LintResult(emptyList())
 
-        // Destructive checks on full command
         val compact = trimmed.replace(Regex("\\s+"), " ")
         if (Regex("""rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(\s|$)""").containsMatchIn(compact) ||
             Regex("""rm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+/(\s|$)""").containsMatchIn(compact) ||
@@ -59,14 +58,18 @@ object CommandCompatibilityChecker {
             Regex("""rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+\${'$'}HOME(\s|$)""").containsMatchIn(compact)
         ) {
             destructive = true
-            destructiveReason = "This command appears to recursively delete the root, home, or HOME directory."
+            destructiveReason = "This command recursively deletes root, home, or HOME directory."
         }
         if (compact.contains(":(){ :|:& };:") || compact.contains(":(){:|:&};:")) {
             destructive = true
             destructiveReason = "Fork bomb pattern detected."
         }
 
-        // Split into simple segments
+        // Skip compatibility lint for multiline scripts/heredocs so source code inside heredocs never false-triggers.
+        if (trimmed.contains('\n') || trimmed.contains("<<") || trimmed.contains("EOF")) {
+            return LintResult(emptyList(), destructive, destructiveReason)
+        }
+
         val segments = trimmed.split(Regex("""\n|&&|\|\||;|\|"""))
         for (rawSeg in segments) {
             val seg = rawSeg.trim()
@@ -117,7 +120,7 @@ object CommandCompatibilityChecker {
                     LintWarning(
                         id = "systemd",
                         message = "Android/Termux does not have systemd.",
-                        suggestion = "Run the program in foreground or background it with: nohup <command> >/dev/null 2>&1 &",
+                        suggestion = "Run foreground or background it with: nohup <cmd> >/dev/null 2>&1 &",
                         fixedCommand = null
                     )
                 )
@@ -147,8 +150,8 @@ object CommandCompatibilityChecker {
                 warnings.add(
                     LintWarning(
                         id = "fhs",
-                        message = "Hardcoded Linux FHS path detected; Termux uses \$PREFIX.",
-                        suggestion = "Use \$PREFIX/bin/..., \$PREFIX/etc/..., \$TMPDIR, or termux-fix-shebang.",
+                        message = "Hardcoded Linux FHS path detected; Termux uses \${'$'}PREFIX.",
+                        suggestion = "Use \${'$'}PREFIX/bin/..., \${'$'}PREFIX/etc/..., \${'$'}TMPDIR, or termux-fix-shebang.",
                         fixedCommand = null
                     )
                 )
@@ -156,10 +159,8 @@ object CommandCompatibilityChecker {
 
             if (head in setOf("xclip", "xsel", "pbcopy", "wl-copy") || seg.contains("notify-send")) {
                 val fixedSeg = when {
-                    head == "xclip" -> "termux-clipboard-get"
-                    head == "xsel" -> "termux-clipboard-get"
-                    head == "pbcopy" -> "termux-clipboard-set"
-                    head == "wl-copy" -> "termux-clipboard-set"
+                    head == "xclip" || head == "xsel" -> "termux-clipboard-get"
+                    head == "pbcopy" || head == "wl-copy" -> "termux-clipboard-set"
                     seg.contains("notify-send") -> "termux-notification --title \"Notification\""
                     else -> null
                 }
@@ -173,12 +174,12 @@ object CommandCompatibilityChecker {
                 )
             }
 
-            if (seg.contains("/sdcard/", true) && (head == "chmod" || head == "./" || seg.startsWith("./"))) {
+            if (seg.contains("/sdcard/", true) && (head == "chmod" || seg.startsWith("./"))) {
                 warnings.add(
                     LintWarning(
                         id = "noexec",
                         message = "Shared storage (/sdcard) is usually mounted noexec.",
-                        suggestion = "Run with bash script.sh or copy the file into \$HOME first.",
+                        suggestion = "Run with bash script.sh or copy the file into \${'$'}HOME first.",
                         fixedCommand = if (head == "chmod") null else seg.replace("./", "bash ")
                     )
                 )
@@ -195,11 +196,13 @@ object CommandCompatibilityChecker {
         stderr: String,
         stdout: String
     ): List<FixSuggestion> {
-        val text = (stderr + "\n" + stdout)
+        val text = stderr + "\n" + stdout
         val fixes = mutableListOf<FixSuggestion>()
         val lower = text.lowercase()
 
-        if (exitCode == 127 || lower.contains("command not found") || lower.contains("no command") && lower.contains("found, did you mean")) {
+        if (exitCode == 127 || lower.contains("command not found") ||
+            (lower.contains("no command") && lower.contains("found, did you mean"))
+        ) {
             val missing = extractMissingCommand(text)
             if (missing != null) {
                 val pkg = mapPkg(missing)
@@ -221,18 +224,18 @@ object CommandCompatibilityChecker {
                     title = "Bad shebang interpreter",
                     actionLabel = "Fix Shebang",
                     suggestedCommand = "termux-fix-shebang ${file ?: "script.sh"}",
-                    explanation = "Rewrite the shebang line to Termux's \$PREFIX path."
+                    explanation = "Rewrite the shebang line to Termux's \${'$'}PREFIX path."
                 )
             )
         }
 
-        if (text.contains("\r") || lower.contains("$'\\r': command not found") || lower.contains("^m")) {
+        if (text.contains("\r") || lower.contains("\$'\\r': command not found") || lower.contains("^m")) {
             val file = extractFileFromError(text) ?: command.substringAfterLast(" ").trim().ifBlank { "script.sh" }
             fixes.add(
                 FixSuggestion(
                     title = "Windows CRLF line endings detected",
                     actionLabel = "Strip CRLF",
-                    suggestedCommand = "sed -i 's/\\r$//' $file",
+                    suggestedCommand = "sed -i 's/\\r\$//' $file",
                     explanation = "Convert CRLF to LF so bash can execute the script."
                 )
             )
@@ -286,7 +289,7 @@ object CommandCompatibilityChecker {
             fixes.add(
                 FixSuggestion(
                     title = "Storage full or directory busy",
-                    actionLabel = null ?: "Info",
+                    actionLabel = null,
                     suggestedCommand = null,
                     explanation = "Free up storage space or remove the target directory before retrying."
                 )
@@ -297,10 +300,8 @@ object CommandCompatibilityChecker {
     }
 
     private fun extractMissingCommand(text: String): String? {
-        val regex1 = Regex("""([\w.-]+): (?:command )?not found""")
-        regex1.find(text)?.let { return it.groupValues[1] }
-        val regex2 = Regex("""No command ([\w.-]+) found""")
-        regex2.find(text)?.let { return it.groupValues[1] }
+        Regex("""([\w.-]+): (?:command )?not found""").find(text)?.let { return it.groupValues[1] }
+        Regex("""No command ([\w.-]+) found""").find(text)?.let { return it.groupValues[1] }
         return null
     }
 

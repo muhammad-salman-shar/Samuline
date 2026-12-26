@@ -33,6 +33,9 @@ class ExecutionManager(private val context: Context) {
         val pwdFile: File,
         val pidFile: File,
         val branchFile: File,
+        var lastOutLen: Long = -1L,
+        var lastErrLen: Long = -1L,
+        var lastCombined: String = "",
         var lastGhaKind: GhaKind? = null,
         var lastGhaSummary: String = ""
     )
@@ -50,6 +53,7 @@ class ExecutionManager(private val context: Context) {
 
         val workDir = if (currentDir.isNotBlank()) currentDir else prefs.termuxHome
         val escaped = workDir.replace("\\", "\\\\").replace("\"", "\\\"")
+        val homeEscaped = prefs.termuxHome.replace("\\", "\\\\").replace("\"", "\\\"")
 
         val autoWatch = prefs.autoWatch && command.contains("git push") && !command.contains("gh run")
         val repoCfg = prefs.ghRepo.trim()
@@ -58,7 +62,7 @@ class ExecutionManager(private val context: Context) {
             append("cd \"")
             append(escaped)
             append("\" 2>/dev/null || cd \"")
-            append(prefs.termuxHome)
+            append(homeEscaped)
             append("\"\n")
             append("export TERM=xterm-256color\n")
             append("export COLORTERM=truecolor\n")
@@ -209,14 +213,23 @@ class ExecutionManager(private val context: Context) {
         if (shutDown) return
         val re = running[execId] ?: return
 
-        val outText = safeRead(re.outFile)
-        val errText = safeRead(re.errFile)
-        val combined = buildCombined(outText, errText)
-        mainHandler.post { onLiveUpdate?.invoke(execId, combined) }
+        val outLen = if (re.outFile.exists()) re.outFile.length() else 0L
+        val errLen = if (re.errFile.exists()) re.errFile.length() else 0L
+        val exitExists = re.exitFile.exists()
 
-        val gha = GitHubActionsWatcher.parse(re.record.command, combined)
-        if (gha != null) {
-            if (gha.kind == GhaKind.RUNNING) {
+        if (outLen != re.lastOutLen || errLen != re.lastErrLen || exitExists) {
+            re.lastOutLen = outLen
+            re.lastErrLen = errLen
+            val outText = safeRead(re.outFile)
+            val errText = safeRead(re.errFile)
+            val combined = buildCombined(outText, errText)
+            if (combined != re.lastCombined) {
+                re.lastCombined = combined
+                mainHandler.post { onLiveUpdate?.invoke(execId, combined) }
+            }
+
+            val gha = GitHubActionsWatcher.parse(re.record.command, combined)
+            if (gha != null && gha.kind == GhaKind.RUNNING) {
                 if (re.lastGhaKind != GhaKind.RUNNING || re.lastGhaSummary != gha.summary) {
                     re.lastGhaKind = GhaKind.RUNNING
                     re.lastGhaSummary = gha.summary
@@ -225,7 +238,7 @@ class ExecutionManager(private val context: Context) {
             }
         }
 
-        if (re.exitFile.exists()) {
+        if (exitExists) {
             try { Thread.sleep(80) } catch (_: Exception) {}
             val finalOut = safeRead(re.outFile)
             val finalErr = safeRead(re.errFile)
@@ -259,8 +272,7 @@ class ExecutionManager(private val context: Context) {
                 exitCode
             )
 
-            val finalCombined = buildCombined(finalOut, finalErr) +
-                "\n\n[Exit code: " + exitCode + "]"
+            val finalCombined = buildCombined(finalOut, finalErr) + "\n\n[Exit code: " + exitCode + "]"
             val finalGha = GitHubActionsWatcher.parse(updated.command, finalCombined)
             if (finalGha != null && finalGha.kind != GhaKind.RUNNING) {
                 NotificationHelper.notifyGhaFinished(context, finalGha, execId, updated.command)
@@ -301,12 +313,12 @@ class ExecutionManager(private val context: Context) {
                 val killScript = File(parentDir, "cancel.sh")
                 killScript.writeText(
                     "PID=" + pid + "\n" +
-                    "if [ -n \"\$PID\" ]; then\n" +
-                    "  pkill -TERM -P \$PID 2>/dev/null\n" +
-                    "  kill -TERM \$PID 2>/dev/null\n" +
-                    "  sleep 1\n" +
-                    "  kill -KILL \$PID 2>/dev/null\n" +
-                    "fi\n"
+                        "if [ -n \"\$PID\" ]; then\n" +
+                        "  pkill -TERM -P \$PID 2>/dev/null\n" +
+                        "  kill -TERM \$PID 2>/dev/null\n" +
+                        "  sleep 1\n" +
+                        "  kill -KILL \$PID 2>/dev/null\n" +
+                        "fi\n"
                 )
                 TermuxRunner.run(context, killScript, prefs.termuxHome)
             }

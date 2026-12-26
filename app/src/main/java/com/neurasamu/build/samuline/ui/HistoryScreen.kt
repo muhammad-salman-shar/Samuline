@@ -11,7 +11,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
@@ -49,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import com.neurasamu.build.samuline.history.ExecutionRecord
 import com.neurasamu.build.samuline.history.HistoryHit
 import com.neurasamu.build.samuline.shell.CommandCompatibilityChecker
+import com.neurasamu.build.samuline.terminal.TerminalBuffer
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -56,6 +56,7 @@ import java.util.Date
 import java.util.Locale
 
 private val DATE_FMT = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+private const val HISTORY_DETAIL_DISPLAY_LIMIT = 2000
 
 fun readFileSafe(path: String): String {
     return try {
@@ -78,28 +79,20 @@ fun buildRecordOutput(record: ExecutionRecord): String {
     return sb.toString()
 }
 
-private fun highlightText(text: String, query: String): AnnotatedString {
+private fun applyHighlight(base: AnnotatedString, query: String): AnnotatedString {
+    if (query.isBlank()) return base
     val builder = AnnotatedString.Builder()
-    if (query.isBlank()) {
-        builder.append(text)
-        return builder.toAnnotatedString()
-    }
-    val lower = text.lowercase()
+    builder.append(base)
+    val lower = base.text.lowercase()
     val q = query.lowercase()
     var idx = 0
     while (true) {
         val found = lower.indexOf(q, idx)
-        if (found < 0) {
-            builder.append(text.substring(idx))
-            break
-        }
-        if (found > idx) builder.append(text.substring(idx, found))
-        val start = builder.length
-        builder.append(text.substring(found, found + q.length))
+        if (found < 0) break
         builder.addStyle(
             SpanStyle(background = Color(0xFFFFEB3B), color = Color.Black),
-            start,
-            builder.length
+            found,
+            found + q.length
         )
         idx = found + q.length
     }
@@ -162,14 +155,14 @@ fun HistoryList(
                             if (it.length > 100) it.substring(0, 100) + "..." else it
                         }
                         Text(
-                            text = highlightText(preview, query),
+                            text = preview,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 13.sp
                         )
                         if (!hit.snippet.isNullOrBlank()) {
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                text = highlightText("... " + hit.snippet, query),
+                                text = "... " + hit.snippet,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
                                 color = Color(0xFFBDBDBD)
@@ -197,12 +190,20 @@ fun HistoryDetail(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val output = remember(record.id) { buildRecordOutput(record) }
-    val lines = remember(output) { output.split('\n') }
+    val parsed = remember(record.id, output) {
+        val tb = TerminalBuffer()
+        tb.setRaw(output)
+        val total = tb.lineCount
+        val colored = tb.toAnnotatedLines(limit = HISTORY_DETAIL_DISPLAY_LIMIT)
+        Pair(total, colored)
+    }
+    val totalLines = parsed.first
+    val baseLines = parsed.second
     var query by remember(record.id) { mutableStateOf("") }
     var currentMatch by remember(record.id) { mutableIntStateOf(0) }
-    val matchLineIndices = remember(lines, query) {
+    val matchLineIndices = remember(baseLines, query) {
         if (query.isBlank()) emptyList()
-        else lines.mapIndexedNotNull { idx, line -> if (line.contains(query, true)) idx else null }
+        else baseLines.mapIndexedNotNull { idx, line -> if (line.text.contains(query, true)) idx else null }
     }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -256,14 +257,12 @@ fun HistoryDetail(
                 LinkHandler.openLink(context, lm.raw)
             }
         }
-        SelectionContainer {
-            Text(
-                text = linkedCommand,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
+        Text(
+            text = linkedCommand,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 13.sp,
+            modifier = Modifier.fillMaxWidth()
+        )
 
         Spacer(Modifier.height(6.dp))
         val code = record.exitCode?.toString() ?: "-"
@@ -271,7 +270,7 @@ fun HistoryDetail(
             (record.endTime - record.startTime).toString() + " ms"
         } else "-"
         Text(
-            text = "Status: " + record.status.value + " | Exit: " + code + " | Duration: " + dur,
+            text = "Status: " + record.status.value + " | Exit: " + code + " | Duration: " + dur + " | Lines: " + totalLines,
             style = MaterialTheme.typography.labelSmall
         )
         Text(
@@ -320,15 +319,27 @@ fun HistoryDetail(
         )
 
         Spacer(Modifier.height(6.dp))
-        Text("Output", style = MaterialTheme.typography.labelMedium)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Output", style = MaterialTheme.typography.labelMedium)
+            Spacer(Modifier.weight(1f))
+            Text("Lines: $totalLines", style = MaterialTheme.typography.labelSmall)
+        }
+        if (totalLines > HISTORY_DETAIL_DISPLAY_LIMIT) {
+            Text(
+                "[Showing last $HISTORY_DETAIL_DISPLAY_LIMIT of $totalLines lines]",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = Color(0xFF9E9E9E)
+            )
+        }
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxWidth().height(320.dp)
         ) {
-            itemsIndexed(lines) { _, line ->
+            itemsIndexed(baseLines) { _, line ->
                 val linked = remember(line, query) {
-                    val base = highlightText(line, query)
-                    LinkHandler.addLinksToAnnotated(base) { lm ->
+                    val hl = applyHighlight(line, query)
+                    LinkHandler.addLinksToAnnotated(hl) { lm ->
                         LinkHandler.openLink(context, lm.raw)
                     }
                 }
