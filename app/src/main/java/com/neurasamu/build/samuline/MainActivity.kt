@@ -114,6 +114,10 @@ import com.neurasamu.build.samuline.ui.SingleAction
 import com.neurasamu.build.samuline.ui.SingleActionFab
 import com.neurasamu.build.samuline.ui.applyTextFieldKey
 import com.neurasamu.build.samuline.ui.readFileSafe
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.neurasamu.build.samuline.data.OverlayButtonState
+import com.neurasamu.build.samuline.exec.OverlayButtonService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -152,6 +156,14 @@ private fun hasStoragePermission(context: android.content.Context): Boolean {
         Environment.isExternalStorageManager()
     } else {
         context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }
+}
+
+private fun hasOverlayPermission(context: android.content.Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        Settings.canDrawOverlays(context)
+    } else {
+        true
     }
 }
 
@@ -221,6 +233,8 @@ fun SaMulineApp() {
     var historySearching by remember { mutableStateOf(false) }
     var historySheet by remember { mutableStateOf<HistorySheetState>(HistorySheetState.Closed) }
     var confirmClearHistory by remember { mutableStateOf(false) }
+    var overlayEnabled by remember { mutableStateOf(prefs.overlayEnabled) }
+    var hasOverlayPerm by remember { mutableStateOf(hasOverlayPermission(context)) }
 
     var termuxInstalled by remember { mutableStateOf(TermuxAvailability.isTermuxInstalled(context)) }
     var permGranted by remember { mutableStateOf(TermuxAvailability.hasRunCommandPermission(context)) }
@@ -240,6 +254,75 @@ fun SaMulineApp() {
     val outputListState = rememberLazyListState()
     val pendingCommandFlow by PendingCommand.command.collectAsState()
     val pendingExecIdFlow by PendingCommand.executionId.collectAsState()
+
+    val activityCtx = context as? ComponentActivity
+    DisposableEffect(activityCtx) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasOverlayPerm = hasOverlayPermission(context)
+            }
+        }
+        activityCtx?.lifecycle?.addObserver(observer)
+        onDispose { activityCtx?.lifecycle?.removeObserver(observer) }
+    }
+
+    LaunchedEffect(singleAction) {
+        OverlayButtonState.currentAction.value = singleAction
+    }
+
+    LaunchedEffect(buttonMode, overlayEnabled, hasOverlayPerm) {
+        OverlayButtonState.singleModeActive.value = (buttonMode == "SINGLE")
+        if (buttonMode == "SINGLE" && overlayEnabled && hasOverlayPerm) {
+            if (!OverlayButtonState.overlayRunning.value) {
+                OverlayButtonService.start(context)
+            }
+        } else {
+            OverlayButtonService.stop(context)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        OverlayButtonState.onActionClick = {
+            val action = singleAction
+            when (action) {
+                SingleAction.PASTE -> {
+                    val pasted = clipboard.getText()?.text ?: ""
+                    if (pasted.isBlank()) {
+                        toast(context, "Clipboard empty")
+                        statusText = "Clipboard empty"
+                    } else {
+                        inputValue = TextFieldValue(pasted)
+                        singleAction = SingleAction.RUN
+                        statusText = "Pasted"
+                    }
+                }
+                SingleAction.RUN -> {
+                    if (currentExecId != null) {
+                        singleAction = SingleAction.STOP
+                    } else if (inputValue.text.isBlank()) {
+                        singleAction = SingleAction.PASTE
+                    } else {
+                        submitCommand(inputValue.text)
+                    }
+                }
+                SingleAction.STOP -> {
+                    currentExecId?.let { manager.cancel(it) }
+                    singleAction = SingleAction.COPY
+                }
+                SingleAction.COPY -> {
+                    copyOutputOnly()
+                    singleAction = SingleAction.CLEAR_ALL
+                }
+                SingleAction.CLEAR_ALL -> {
+                    clearInputOnly()
+                    clearOutputOnly()
+                    singleAction = SingleAction.PASTE
+                    statusText = "Cleared"
+                }
+            }
+        }
+        onDispose { OverlayButtonState.onActionClick = null }
+    }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -1401,6 +1484,48 @@ Tip: Prefix with backslash to send a built-in name to real bash.
                         compatHints = it
                         prefs.compatHints = it
                     })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Floating button over other apps")
+                        if (!hasOverlayPerm) {
+                            Text(
+                                "Needs Display over other apps permission",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFFFB300)
+                            )
+                        }
+                    }
+                    Switch(checked = overlayEnabled, onCheckedChange = { checked ->
+                        if (checked) {
+                            prefs.overlayEnabled = true
+                            overlayEnabled = true
+                            if (!hasOverlayPerm) {
+                                try {
+                                    val intent = Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:" + context.packageName)
+                                    )
+                                    context.startActivity(intent)
+                                } catch (_: Exception) {}
+                            }
+                        } else {
+                            prefs.overlayEnabled = false
+                            overlayEnabled = false
+                            OverlayButtonService.stop(context)
+                        }
+                    })
+                }
+                if (overlayEnabled && !hasOverlayPerm) {
+                    OutlinedButton(onClick = {
+                        try {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:" + context.packageName)
+                            )
+                            context.startActivity(intent)
+                        } catch (_: Exception) {}
+                    }) { Text("Grant overlay permission") }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Auto-watch Actions after git push", modifier = Modifier.weight(1f))

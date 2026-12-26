@@ -76,4 +76,16 @@ class SaMulinePrefs(context: Context) {
     var autoWatch: Boolean
         get() = prefs.getBoolean("auto_watch", false)
         set(v) { prefs.edit().putBoolean("auto_watch", v).apply() }
+
+    var overlayEnabled: Boolean
+        get() = prefs.getBoolean("overlay_enabled", false)
+        set(v) { prefs.edit().putBoolean("overlay_enabled", v).apply() }
+
+    var overlayX: Float
+        get() = prefs.getFloat("overlay_x", -1f)
+        set(v) { prefs.edit().putFloat("overlay_x", v).apply() }
+
+    var overlayY: Float
+        get() = prefs.getFloat("overlay_y", -1f)
+        set(v) { prefs.edit().putFloat("overlay_y", v).apply() }
 }
