@@ -281,48 +281,6 @@ fun SaMulineApp() {
         }
     }
 
-    DisposableEffect(Unit) {
-        OverlayButtonState.onActionClick = {
-            val action = singleAction
-            when (action) {
-                SingleAction.PASTE -> {
-                    val pasted = clipboard.getText()?.text ?: ""
-                    if (pasted.isBlank()) {
-                        toast(context, "Clipboard empty")
-                        statusText = "Clipboard empty"
-                    } else {
-                        inputValue = TextFieldValue(pasted)
-                        singleAction = SingleAction.RUN
-                        statusText = "Pasted"
-                    }
-                }
-                SingleAction.RUN -> {
-                    if (currentExecId != null) {
-                        singleAction = SingleAction.STOP
-                    } else if (inputValue.text.isBlank()) {
-                        singleAction = SingleAction.PASTE
-                    } else {
-                        submitCommand(inputValue.text)
-                    }
-                }
-                SingleAction.STOP -> {
-                    currentExecId?.let { manager.cancel(it) }
-                    singleAction = SingleAction.COPY
-                }
-                SingleAction.COPY -> {
-                    copyOutputOnly()
-                    singleAction = SingleAction.CLEAR_ALL
-                }
-                SingleAction.CLEAR_ALL -> {
-                    clearInputOnly()
-                    clearOutputOnly()
-                    singleAction = SingleAction.PASTE
-                    statusText = "Cleared"
-                }
-            }
-        }
-        onDispose { OverlayButtonState.onActionClick = null }
-    }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -667,6 +625,49 @@ Tip: Prefix with backslash to send a built-in name to real bash.
                 runRealCommand(cmd)
             }
         }
+    }
+
+    DisposableEffect(Unit) {
+        OverlayButtonState.onActionClick = {
+            val action = singleAction
+            when (action) {
+                SingleAction.PASTE -> {
+                    val pasted = clipboard.getText()?.text ?: ""
+                    if (pasted.isBlank()) {
+                        toast(context, "Clipboard empty")
+                        statusText = "Clipboard empty"
+                    } else {
+                        inputValue = TextFieldValue(pasted)
+                        singleAction = SingleAction.RUN
+                        statusText = "Pasted"
+                    }
+                }
+                SingleAction.RUN -> {
+                    if (currentExecId != null) {
+                        singleAction = SingleAction.STOP
+                    } else if (inputValue.text.isBlank()) {
+                        singleAction = SingleAction.PASTE
+                    } else {
+                        submitCommand(inputValue.text)
+                    }
+                }
+                SingleAction.STOP -> {
+                    currentExecId?.let { manager.cancel(it) }
+                    singleAction = SingleAction.COPY
+                }
+                SingleAction.COPY -> {
+                    copyOutputOnly()
+                    singleAction = SingleAction.CLEAR_ALL
+                }
+                SingleAction.CLEAR_ALL -> {
+                    clearInputOnly()
+                    clearOutputOnly()
+                    singleAction = SingleAction.PASTE
+                    statusText = "Cleared"
+                }
+            }
+        }
+        onDispose { OverlayButtonState.onActionClick = null }
     }
 
     DisposableEffect(Unit) {
